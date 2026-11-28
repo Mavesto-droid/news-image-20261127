@@ -1,27 +1,99 @@
-// news-image-20261127 — a one-page newspaper front page summing up the world
-// news of Friday 27 November 2026, drawn from scratch in pure Node 22
-// standard library code. No network at run time: the text is set from vector
-// glyph outlines shipped beside this file in glyphs.json (DejaVu outlines,
-// extracted from the system fonts), the picture is drawn with polygons,
-// circles and rectangles, and the PNG is encoded by hand (zlib deflate).
+// news-image-20261127 — "THE WORLD TODAY", Friday 27 November 2026.
 //
-// Run:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-// The program is deterministic: same input files, same bytes out, every run.
+// A one-page newspaper front page drawn entirely in code and written out
+// as a 1024x1024 PNG. Node 22+ (type stripping), standard library only,
+// no network access at runtime. Text is set from the vector outlines in
+// glyphs.json (DejaVu, regular + bold); every shape on the page — the
+// masthead rules, the lead illustration, the columns, the markets strip —
+// is drawn with the small raster primitives in this file. The PNG itself
+// is encoded by hand: raw scanlines, zlib deflate, IHDR/IDAT/IEND chunks
+// with CRC-32. The run is deterministic: the same input files always
+// produce the same bytes.
+//
+// Usage:
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Output: $MAKEFUN_OUTPUT_DIR/entry.png
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { deflateSync } from 'node:zlib';
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
+import { createHash } from "node:crypto";
 
 // ---------------------------------------------------------------------------
-// PNG encoding (hand-rolled: signature, IHDR, IDAT, IEND, CRC32)
+// Page geometry and palette
+// ---------------------------------------------------------------------------
+
+const PAGE_W = 1024;
+const PAGE_H = 1024;
+const MARGIN = 36; // outer paper margin, all sides
+const COL_W = PAGE_W - MARGIN * 2;
+
+type Rgb = [number, number, number];
+
+const INK: Rgb = [24, 22, 18]; // near-black warm ink
+const PAPER: Rgb = [247, 242, 231]; // newsprint cream
+const PAPER_DARK: Rgb = [238, 231, 214];
+const RED: Rgb = [178, 34, 28]; // kicker / accent red
+const NAVY: Rgb = [18, 38, 66]; // markets band + sea deep
+const SEA_DEEP: Rgb = [16, 54, 84];
+const SEA_MID: Rgb = [28, 96, 138];
+const SEA_LIGHT: Rgb = [74, 148, 184];
+const SKY_TOP: Rgb = [232, 178, 110]; // dusk amber
+const SKY_MID: Rgb = [238, 205, 150];
+const SKY_LOW: Rgb = [246, 226, 182];
+const SUN: Rgb = [232, 116, 44];
+const HULL: Rgb = [52, 58, 66];
+const HULL_DARK: Rgb = [34, 38, 46];
+const DECK: Rgb = [214, 196, 158];
+const WHITE: Rgb = [252, 250, 244];
+const GREY: Rgb = [110, 104, 92];
+const BLAST: Rgb = [255, 196, 66];
+const BLAST_CORE: Rgb = [255, 238, 170];
+const SMOKE: Rgb = [96, 92, 86];
+
+// ---------------------------------------------------------------------------
+// Glyph data
+// ---------------------------------------------------------------------------
+
+interface Glyph {
+  adv: number;
+  c: number[][][];
+}
+
+interface GlyphFile {
+  unitsPerEm: number;
+  regular: Record<string, Glyph>;
+  bold: Record<string, Glyph>;
+}
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const GLYPHS: GlyphFile = JSON.parse(
+  readFileSync(join(HERE, "glyphs.json"), "utf8"),
+) as GlyphFile;
+const UPM = GLYPHS.unitsPerEm;
+
+function glyphFor(ch: string, bold: boolean): Glyph | null {
+  const table = bold ? GLYPHS.bold : GLYPHS.regular;
+  const g = table[ch];
+  if (g) return g;
+  // Fall back to the other weight, then to a blank advance.
+  const other = bold ? GLYPHS.regular[ch] : GLYPHS.bold[ch];
+  if (other) return other;
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// CRC-32 (PNG chunk checksums) and the hand-rolled PNG encoder
 // ---------------------------------------------------------------------------
 
 const CRC_TABLE: Uint32Array = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
-    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
     table[n] = c >>> 0;
   }
   return table;
@@ -29,88 +101,77 @@ const CRC_TABLE: Uint32Array = (() => {
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
   return (c ^ 0xffffffff) >>> 0;
 }
 
 function pngChunk(type: string, data: Buffer): Buffer {
-  const out = Buffer.alloc(12 + data.length);
-  out.writeUInt32BE(data.length, 0);
-  out.write(type, 4, 'ascii');
-  data.copy(out, 8);
-  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
-  return out;
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crc]);
 }
 
+/** Encode an RGB raster (row-major, 3 bytes per pixel) as a PNG buffer. */
 function encodePng(width: number, height: number, rgb: Uint8Array): Buffer {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // colour type: truecolour RGB
+  ihdr[9] = 2; // colour type 2 = truecolour RGB
   ihdr[10] = 0; // compression
   ihdr[11] = 0; // filter
   ihdr[12] = 0; // interlace
-  // One filter byte (0 = none) per scanline, then raw RGB triples.
+
+  // One filter byte (0 = none) at the head of every scanline.
   const raw = Buffer.alloc(height * (1 + width * 3));
   for (let y = 0; y < height; y++) {
-    raw[y * (1 + width * 3)] = 0;
-    Buffer.from(rgb.buffer, rgb.byteOffset + y * width * 3, width * 3)
-      .copy(raw, y * (1 + width * 3) + 1);
+    const dst = y * (1 + width * 3);
+    raw[dst] = 0;
+    raw.set(rgb.subarray(y * width * 3, (y + 1) * width * 3), dst + 1);
   }
   const idat = deflateSync(raw, { level: 9 });
+
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', idat),
-    pngChunk('IEND', Buffer.alloc(0)),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
 
 // ---------------------------------------------------------------------------
-// Colour helpers
+// Raster canvas: a flat RGB buffer with small drawing primitives
 // ---------------------------------------------------------------------------
 
-type RGB = [number, number, number];
+type Pt = [number, number];
 
-function hex(h: string): RGB {
-  const n = parseInt(h.slice(1), 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-const PAPER = hex('#f6f1e3');
-const INK = hex('#16130e');
-const RED = hex('#a81f26');
-const BLUE = hex('#1d4e89');
-const SLATE = hex('#3d4450');
-const MUTED = hex('#5c564a');
-const SKY = hex('#cfe0ea');
-const SKY_TOP = hex('#9dbfd4');
-const SEA = hex('#5d87a3');
-const SEA_DARK = hex('#3f6a86');
-const SMOKE = hex('#6f6a63');
-const SMOKE_LIGHT = hex('#9a948a');
-const STEEL = hex('#2c2f36');
-const STEEL_LIGHT = hex('#4a4e57');
-const GOLD = hex('#c08a1e');
-const GREEN = hex('#1e6b3a');
-const CONTAINER_RED = hex('#b03a2e');
-const CONTAINER_BLUE = hex('#2e6db0');
-const CONTAINER_GOLD = hex('#d9a521');
-const CONTAINER_GREEN = hex('#2e7d4f');
-const HULL = hex('#23272e');
-const HULL_RED = hex('#7e2a22');
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
 
-// ---------------------------------------------------------------------------
-// Canvas: an RGB raster with polygon / circle / rectangle drawing
-// ---------------------------------------------------------------------------
+function mixRgb(a: Rgb, b: Rgb, t: number): Rgb {
+  return [
+    Math.round(lerp(a[0], b[0], t)),
+    Math.round(lerp(a[1], b[1], t)),
+    Math.round(lerp(a[2], b[2], t)),
+  ];
+}
 
 class Canvas {
   readonly w: number;
   readonly h: number;
-  readonly px: Uint8Array; // row-major RGB
+  readonly px: Uint8Array; // 3 bytes per pixel, row-major
 
-  constructor(w: number, h: number, bg: RGB) {
+  constructor(w: number, h: number, bg: Rgb) {
     this.w = w;
     this.h = h;
     this.px = new Uint8Array(w * h * 3);
@@ -121,553 +182,585 @@ class Canvas {
     }
   }
 
-  set(x: number, y: number, c: RGB): void {
-    if (x < 0 || y < 0 || x >= this.w || y >= this.h) return;
-    const i = (y * this.w + x) * 3;
-    this.px[i] = c[0];
-    this.px[i + 1] = c[1];
-    this.px[i + 2] = c[2];
+  set(x: number, y: number, c: Rgb): void {
+    const ix = Math.round(x);
+    const iy = Math.round(y);
+    if (ix < 0 || iy < 0 || ix >= this.w || iy >= this.h) return;
+    const o = (iy * this.w + ix) * 3;
+    this.px[o] = c[0];
+    this.px[o + 1] = c[1];
+    this.px[o + 2] = c[2];
   }
 
-  rect(x: number, y: number, w: number, h: number, c: RGB): void {
+  /** Solid rectangle, x/y/w/h in pixels (fractions are rounded outward). */
+  rect(x: number, y: number, w: number, h: number, c: Rgb): void {
     const x0 = Math.max(0, Math.floor(x));
     const y0 = Math.max(0, Math.floor(y));
     const x1 = Math.min(this.w, Math.ceil(x + w));
     const y1 = Math.min(this.h, Math.ceil(y + h));
     for (let yy = y0; yy < y1; yy++) {
+      let o = (yy * this.w + x0) * 3;
       for (let xx = x0; xx < x1; xx++) {
-        const i = (yy * this.w + xx) * 3;
-        this.px[i] = c[0];
-        this.px[i + 1] = c[1];
-        this.px[i + 2] = c[2];
+        this.px[o] = c[0];
+        this.px[o + 1] = c[1];
+        this.px[o + 2] = c[2];
+        o += 3;
       }
     }
   }
 
-  // Filled circle by horizontal spans.
-  disc(cx: number, cy: number, r: number, c: RGB): void {
-    const rr = Math.round(r);
-    for (let dy = -rr; dy <= rr; dy++) {
-      const half = Math.floor(Math.sqrt(Math.max(0, rr * rr - dy * dy)));
-      const y = Math.round(cy) + dy;
-      if (y < 0 || y >= this.h) continue;
-      for (let dx = -half; dx <= half; dx++) {
-        const x = Math.round(cx) + dx;
-        if (x < 0 || x >= this.w) continue;
-        const i = (y * this.w + x) * 3;
-        this.px[i] = c[0];
-        this.px[i + 1] = c[1];
-        this.px[i + 2] = c[2];
+  /** Horizontal band blended from colour `a` at the top to `b` at the bottom. */
+  vband(x: number, y: number, w: number, h: number, a: Rgb, b: Rgb): void {
+    const y0 = Math.max(0, Math.floor(y));
+    const y1 = Math.min(this.h, Math.ceil(y + h));
+    for (let yy = y0; yy < y1; yy++) {
+      const t = h <= 1 ? 0 : (yy - y) / h;
+      this.rect(x, yy, w, 1, mixRgb(a, b, clamp(t, 0, 1)));
+    }
+  }
+
+  /** Filled circle. */
+  disc(cx: number, cy: number, r: number, c: Rgb): void {
+    this.ellipse(cx, cy, r, r, c);
+  }
+
+  /** Filled ellipse, radii in pixels. */
+  ellipse(cx: number, cy: number, rx: number, ry: number, c: Rgb): void {
+    const y0 = Math.max(0, Math.floor(cy - ry));
+    const y1 = Math.min(this.h - 1, Math.ceil(cy + ry));
+    for (let yy = y0; yy <= y1; yy++) {
+      const dy = (yy + 0.5 - cy) / ry;
+      if (Math.abs(dy) > 1) continue;
+      const half = rx * Math.sqrt(1 - dy * dy);
+      const x0 = Math.max(0, Math.ceil(cx - half));
+      const x1 = Math.min(this.w - 1, Math.floor(cx + half));
+      let o = (yy * this.w + x0) * 3;
+      for (let xx = x0; xx <= x1; xx++) {
+        this.px[o] = c[0];
+        this.px[o + 1] = c[1];
+        this.px[o + 2] = c[2];
+        o += 3;
       }
     }
   }
 
-  // Filled polygon, even-odd rule, scanline by scanline. Points are [x, y].
-  poly(points: Array<[number, number]>, c: RGB): void {
-    this.polyMulti([points], c);
+  /** Ring (outline of a circle) drawn as a thick stroked disc edge. */
+  ring(cx: number, cy: number, r: number, thick: number, c: Rgb): void {
+    const y0 = Math.max(0, Math.floor(cy - r - thick));
+    const y1 = Math.min(this.h - 1, Math.ceil(cy + r + thick));
+    for (let yy = y0; yy <= y1; yy++) {
+      for (let xx = Math.max(0, Math.floor(cx - r - thick)); xx <= Math.min(this.w - 1, Math.ceil(cx + r + thick)); xx++) {
+        const d = Math.hypot(xx + 0.5 - cx, yy + 0.5 - cy);
+        if (Math.abs(d - r) <= thick / 2) this.set(xx, yy, c);
+      }
+    }
   }
 
-  // Fill several contours at once with one even-odd pass, so the inner
-  // contour of a letter (the hole of an "O", "D", "a", "e" ...) is left
-  // unfilled instead of painted solid.
-  polyMulti(contours: Array<Array<[number, number]>>, c: RGB): void {
+  /**
+   * Even-odd scanline fill of one or more closed polygons. Intersections
+   * from every polygon are pooled per scanline, sorted, and filled in
+   * pairs — so a glyph's inner contour (the counter of an "O", "D", "a")
+   * cuts a hole instead of being painted solid. A single polygon is
+   * just the one-element case. Points are in pixel space; polygons need
+   * not be convex.
+   */
+  fillPolys(polys: Pt[][], c: Rgb): void {
     let minY = Infinity;
     let maxY = -Infinity;
-    for (const points of contours) {
-      if (points.length < 3) continue;
+    for (const points of polys) {
       for (const [, y] of points) {
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
       }
     }
     if (!Number.isFinite(minY)) return;
-    const y0 = Math.max(0, Math.ceil(minY));
-    const y1 = Math.min(this.h - 1, Math.floor(maxY));
-    for (let y = y0; y <= y1; y++) {
-      const xs: number[] = [];
-      for (const points of contours) {
+    const yStart = Math.max(0, Math.floor(minY));
+    const yEnd = Math.min(this.h - 1, Math.ceil(maxY));
+    const xs: number[] = [];
+    for (let yy = yStart; yy <= yEnd; yy++) {
+      const yc = yy + 0.5;
+      xs.length = 0;
+      for (const points of polys) {
+        if (points.length < 3) continue;
         for (let i = 0; i < points.length; i++) {
-          const [x1, y1p] = points[i];
-          const [x2, y2p] = points[(i + 1) % points.length];
-          if ((y1p <= y && y2p > y) || (y2p <= y && y1p > y)) {
-            xs.push(x1 + ((y - y1p) * (x2 - x1)) / (y2p - y1p));
+          const [x1, y1] = points[i];
+          const [x2, y2] = points[(i + 1) % points.length];
+          if ((y1 <= yc && y2 > yc) || (y2 <= yc && y1 > yc)) {
+            xs.push(x1 + ((yc - y1) * (x2 - x1)) / (y2 - y1));
           }
         }
       }
+      if (xs.length < 2) continue;
       xs.sort((a, b) => a - b);
       for (let k = 0; k + 1 < xs.length; k += 2) {
-        const xa = Math.max(0, Math.ceil(xs[k]));
-        const xb = Math.min(this.w - 1, Math.floor(xs[k + 1]));
-        for (let x = xa; x <= xb; x++) {
-          const i = (y * this.w + x) * 3;
-          this.px[i] = c[0];
-          this.px[i + 1] = c[1];
-          this.px[i + 2] = c[2];
+        const x0 = Math.max(0, Math.ceil(xs[k]));
+        const x1 = Math.min(this.w - 1, Math.floor(xs[k + 1]));
+        let o = (yy * this.w + x0) * 3;
+        for (let xx = x0; xx <= x1; xx++) {
+          this.px[o] = c[0];
+          this.px[o + 1] = c[1];
+          this.px[o + 2] = c[2];
+          o += 3;
         }
       }
     }
   }
 
-  // Thick straight segment, drawn as a rotated rectangle.
-  line(x1: number, y1: number, x2: number, y2: number, t: number, c: RGB): void {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const len = Math.hypot(dx, dy);
-    if (len === 0) {
-      this.disc(x1, y1, t / 2, c);
-      return;
+  /** Even-odd scanline fill of a single closed polygon. */
+  fillPoly(points: Pt[], c: Rgb): void {
+    this.fillPolys([points], c);
+  }
+
+  /** Thick straight line, drawn by stamping discs along the segment. */
+  line(x1: number, y1: number, x2: number, y2: number, thick: number, c: Rgb): void {
+    const dist = Math.hypot(x2 - x1, y2 - y1);
+    const steps = Math.max(1, Math.ceil(dist * 2));
+    const r = thick / 2;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      this.disc(lerp(x1, x2, t), lerp(y1, y2, t), r, c);
     }
-    const nx = (-dy / len) * (t / 2);
-    const ny = (dx / len) * (t / 2);
-    this.poly(
-      [
-        [x1 + nx, y1 + ny],
-        [x2 + nx, y2 + ny],
-        [x2 - nx, y2 - ny],
-        [x1 - nx, y1 - ny],
-      ],
-      c,
-    );
-    this.disc(x1, y1, t / 2, c);
-    this.disc(x2, y2, t / 2, c);
+  }
+
+  /** Dashed straight line: `dash` px on, `gap` px off. */
+  dashed(x1: number, y1: number, x2: number, y2: number, thick: number, dash: number, gap: number, c: Rgb): void {
+    const dist = Math.hypot(x2 - x1, y2 - y1);
+    if (dist === 0) return;
+    const ux = (x2 - x1) / dist;
+    const uy = (y2 - y1) / dist;
+    let d = 0;
+    while (d < dist) {
+      const end = Math.min(d + dash, dist);
+      this.line(x1 + ux * d, y1 + uy * d, x1 + ux * end, y1 + uy * end, thick, c);
+      d = end + gap;
+    }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Text: vector glyphs from glyphs.json, scaled and filled like any polygon
+// Typesetting: glyph outlines -> filled letterforms
 // ---------------------------------------------------------------------------
 
-interface Glyph {
-  adv: number;
-  c: Array<Array<[number, number]>>;
+interface TextStyle {
+  size: number; // em size in pixels
+  bold: boolean;
+  tracking: number; // extra px between glyphs
 }
 
-interface GlyphFile {
-  unitsPerEm: number;
-  regular: Record<string, Glyph>;
-  bold: Record<string, Glyph>;
+/** Width of `text` in pixels at the given style. Unknown glyphs count as a space. */
+function textWidth(text: string, style: TextStyle): number {
+  const scale = style.size / UPM;
+  let w = 0;
+  for (const ch of text) {
+    const g = glyphFor(ch, style.bold);
+    const adv = g ? g.adv : GLYPHS.regular[" "].adv;
+    w += adv * scale + style.tracking;
+  }
+  return w - (text.length > 0 ? style.tracking : 0);
 }
 
-const GLYPHS: GlyphFile = JSON.parse(
-  readFileSync(new URL('./glyphs.json', import.meta.url), 'utf8'),
-) as GlyphFile;
-
-type FontWeight = 'regular' | 'bold';
-
-class Typesetter {
-  private cv: Canvas;
-
-  constructor(cv: Canvas) {
-    this.cv = cv;
-  }
-
-  // Width of a string at a given pixel size (size = em height in px).
-  width(text: string, size: number, weight: FontWeight): number {
-    const face = GLYPHS[weight];
-    const scale = size / GLYPHS.unitsPerEm;
-    let w = 0;
-    for (const ch of text) {
-      const g = face[ch];
-      if (!g) continue;
-      w += g.adv * scale;
-    }
-    return w;
-  }
-
-  // Draw one line of text; returns the x position after the last glyph.
-  // (x, y) is the top-left of the em box; glyphs are flipped vertically
-  // because font coordinates point up and canvas coordinates point down.
-  draw(text: string, x: number, y: number, size: number, weight: FontWeight, c: RGB): number {
-    const face = GLYPHS[weight];
-    const scale = size / GLYPHS.unitsPerEm;
-    let cx = x;
-    for (const ch of text) {
-      const g = face[ch];
-      if (!g) {
-        cx += size * 0.5;
-        continue;
-      }
-      const contours: Array<Array<[number, number]>> = g.c.map((contour) =>
-        contour.map(([px, py]): [number, number] => [cx + px * scale, y + size - py * scale]),
+/**
+ * Draw `text` with its baseline at (x, baselineY). Glyph outlines live
+ * in a y-up coordinate system (baseline = 0, ascenders positive), so the
+ * vertical axis is flipped when mapping into pixel space.
+ */
+function drawText(cv: Canvas, text: string, x: number, baselineY: number, style: TextStyle, color: Rgb): number {
+  const scale = style.size / UPM;
+  let pen = x;
+  for (const ch of text) {
+    const g = glyphFor(ch, style.bold);
+    if (g) {
+      // All contours of the glyph are filled in one even-odd pass, so
+      // counters (the holes in O, D, a, e, 0, 8 ...) stay open.
+      const polys: Pt[][] = g.c.map((contour) =>
+        contour.map(([gx, gy]) => [pen + gx * scale, baselineY - gy * scale] as Pt),
       );
-      this.cv.polyMulti(contours, c);
-      cx += g.adv * scale;
+      cv.fillPolys(polys, color);
+      pen += g.adv * scale + style.tracking;
+    } else {
+      pen += GLYPHS.regular[" "].adv * scale + style.tracking;
     }
-    return cx;
   }
+  return pen;
+}
 
-  drawCentred(text: string, cx: number, y: number, size: number, weight: FontWeight, c: RGB): void {
-    this.draw(text, cx - this.width(text, size, weight) / 2, y, size, weight, c);
-  }
+/** Draw `text` centred on `cx`, baseline at `baselineY`. */
+function drawCentred(cv: Canvas, text: string, cx: number, baselineY: number, style: TextStyle, color: Rgb): void {
+  drawText(cv, text, cx - textWidth(text, style) / 2, baselineY, style, color);
+}
 
-  // Word-wrap a paragraph into lines no wider than maxWidth. Returns lines.
-  wrap(text: string, size: number, weight: FontWeight, maxWidth: number): string[] {
-    const words = text.split(/\s+/).filter((w) => w.length > 0);
-    const lines: string[] = [];
-    let cur = '';
-    for (const word of words) {
-      const trial = cur ? cur + ' ' + word : word;
-      if (this.width(trial, size, weight) <= maxWidth || !cur) {
-        cur = trial;
-      } else {
-        lines.push(cur);
-        cur = word;
-      }
+/** Draw `text` right-aligned so it ends at `rightX`. */
+function drawRight(cv: Canvas, text: string, rightX: number, baselineY: number, style: TextStyle, color: Rgb): void {
+  drawText(cv, text, rightX - textWidth(text, style), baselineY, style, color);
+}
+
+/** Greedy word wrap: split `text` into lines no wider than `maxW`. */
+function wrapLines(text: string, maxW: number, style: TextStyle): string[] {
+  const words = text.split(/\s+/).filter((w) => w.length > 0);
+  const lines: string[] = [];
+  let cur = "";
+  for (const word of words) {
+    const trial = cur === "" ? word : cur + " " + word;
+    if (textWidth(trial, style) <= maxW || cur === "") {
+      cur = trial;
+    } else {
+      lines.push(cur);
+      cur = word;
     }
-    if (cur) lines.push(cur);
-    return lines;
   }
+  if (cur !== "") lines.push(cur);
+  return lines;
+}
 
-  // Draw a wrapped paragraph; returns the y just below the last line.
-  paragraph(
-    text: string,
-    x: number,
-    y: number,
-    maxWidth: number,
-    size: number,
-    weight: FontWeight,
-    c: RGB,
-    lineGap: number,
-  ): number {
-    const lines = this.wrap(text, size, weight, maxWidth);
-    for (const line of lines) {
-      this.draw(line, x, y, size, weight, c);
-      y += size + lineGap;
-    }
-    return y;
+/**
+ * Draw a left-aligned wrapped paragraph. Returns the y position just
+ * below the last baseline + descent, so the caller can stack the next
+ * block without measuring twice.
+ */
+function drawPara(cv: Canvas, text: string, x: number, topY: number, maxW: number, style: TextStyle, leading: number, color: Rgb): number {
+  const lines = wrapLines(text, maxW, style);
+  let y = topY;
+  for (const line of lines) {
+    drawText(cv, line, x, y + style.size * 0.82, style, color);
+    y += leading;
   }
+  return y;
+}
+
+/** Centred wrapped paragraph; returns the y just below the last line. */
+function drawParaCentred(cv: Canvas, text: string, cx: number, topY: number, maxW: number, style: TextStyle, leading: number, color: Rgb): number {
+  const lines = wrapLines(text, maxW, style);
+  let y = topY;
+  for (const line of lines) {
+    drawCentred(cv, line, cx, y + style.size * 0.82, style, color);
+    y += leading;
+  }
+  return y;
 }
 
 // ---------------------------------------------------------------------------
-// Pictures: the lead illustration and the small column icons, all polygons
+// Lead illustration: a merchant ship stopped in the Gulf of Oman
 // ---------------------------------------------------------------------------
 
-// The lead picture: a merchant ship under way in the Gulf of Oman at dusk,
-// a US aircraft overhead, a thin smoke wisp rising from the stern where
-// precision munitions knocked out the propulsion.
-// (x, y) is the top-left of the picture box, w x h its size.
-function drawShip(cv: Canvas, x: number, y: number, w: number, h: number): void {
-  const horizon = y + h * 0.66;
-  // Sky: three horizontal bands, darker toward the top.
-  cv.rect(x, y, w, h * 0.22, SKY_TOP);
-  cv.rect(x, y + h * 0.22, w, h * 0.22, hex('#b6cddc'));
-  cv.rect(x, y + h * 0.44, w, h * 0.22, SKY);
-  // Low sun, half-hidden by haze.
-  cv.disc(x + w * 0.80, y + h * 0.30, h * 0.11, hex('#e8c96a'));
-  cv.disc(x + w * 0.80, y + h * 0.30, h * 0.085, hex('#f0d98c'));
-  // US aircraft overhead: fuselage, swept wings, tail (dark silhouette).
-  const ax = x + w * 0.30;
-  const ay = y + h * 0.16;
-  cv.poly(
-    [
-      [ax - 52, ay + 4],
-      [ax - 18, ay - 2],
-      [ax + 34, ay - 2],
-      [ax + 52, ay + 3],
-      [ax + 30, ay + 7],
-      [ax - 14, ay + 8],
-    ],
-    STEEL,
-  );
-  cv.poly(
-    [
-      [ax - 6, ay - 2],
-      [ax + 8, ay - 26],
-      [ax + 16, ay - 26],
-      [ax + 12, ay - 2],
-    ],
-    STEEL,
-  );
-  cv.poly(
-    [
-      [ax - 2, ay + 8],
-      [ax + 4, ay + 26],
-      [ax + 12, ay + 26],
-      [ax + 14, ay + 8],
-    ],
-    STEEL,
-  );
-  cv.poly(
-    [
-      [ax + 38, ay - 2],
-      [ax + 50, ay - 16],
-      [ax + 56, ay - 14],
-      [ax + 48, ay + 2],
-    ],
-    STEEL,
-  );
-  // Sea.
-  cv.rect(x, horizon, w, h - h * 0.66, SEA);
-  cv.rect(x, horizon + h * 0.10, w, h * 0.05, SEA_DARK);
-  for (let i = 0; i < 7; i++) {
-    const wy = horizon + h * (0.08 + i * 0.04);
-    const wl = w * (0.10 + 0.05 * ((i * 37) % 5));
-    const wx = x + w * (0.06 + 0.13 * ((i * 53) % 6));
-    cv.rect(wx, wy, wl, 3, hex('#8fb2c6'));
+/** A simple eight-point starburst, used for the munition flash at the stern. */
+function starburst(cv: Canvas, cx: number, cy: number, rOuter: number, rInner: number, spikes: number, color: Rgb): void {
+  const pts: Pt[] = [];
+  for (let i = 0; i < spikes * 2; i++) {
+    const r = i % 2 === 0 ? rOuter : rInner;
+    const a = (Math.PI * i) / spikes - Math.PI / 2;
+    pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
   }
-  // Wake behind the ship.
-  for (let i = 0; i < 4; i++) {
-    cv.rect(x + w * (0.10 + i * 0.02), horizon + h * (0.16 + i * 0.03), w * 0.10, 3, hex('#c7dbe6'));
-  }
-  // Ship: hull with a raked bow, red boot-top stripe, deck, containers,
-  // bridge tower and funnel. Bow points right.
-  const shipY = horizon - h * 0.02;
-  const hullH = h * 0.18;
-  cv.poly(
+  cv.fillPoly(pts, color);
+}
+
+/** A little cartoon jet in the sky, nose pointing down-left toward the ship. */
+function drawJet(cv: Canvas, cx: number, cy: number, s: number): void {
+  const body: Pt[] = [
+    [cx - 52 * s, cy + 2 * s],
+    [cx - 30 * s, cy - 5 * s],
+    [cx + 34 * s, cy - 12 * s],
+    [cx + 56 * s, cy - 6 * s],
+    [cx + 44 * s, cy + 2 * s],
+    [cx + 30 * s, cy + 4 * s],
+    [cx - 18 * s, cy + 8 * s],
+  ];
+  cv.fillPoly(body, HULL_DARK);
+  // Swept main wing and tail fin.
+  cv.fillPoly(
     [
-      [x + w * 0.10, shipY - hullH],
-      [x + w * 0.86, shipY - hullH],
-      [x + w * 0.92, shipY],
-      [x + w * 0.10, shipY],
+      [cx - 6 * s, cy - 6 * s],
+      [cx + 12 * s, cy - 30 * s],
+      [cx + 22 * s, cy - 28 * s],
+      [cx + 12 * s, cy - 2 * s],
+    ],
+    HULL_DARK,
+  );
+  cv.fillPoly(
+    [
+      [cx - 46 * s, cy - 2 * s],
+      [cx - 38 * s, cy - 18 * s],
+      [cx - 30 * s, cy - 16 * s],
+      [cx - 32 * s, cy + 0 * s],
+    ],
+    HULL_DARK,
+  );
+  // Canopy glint and a thin contrail trailing behind.
+  cv.fillPoly(
+    [
+      [cx + 22 * s, cy - 11 * s],
+      [cx + 38 * s, cy - 9 * s],
+      [cx + 30 * s, cy - 4 * s],
+      [cx + 18 * s, cy - 6 * s],
+    ],
+    SEA_LIGHT,
+  );
+  cv.line(cx - 54 * s, cy + 4 * s, cx - 118 * s, cy + 16 * s, 2, WHITE);
+}
+
+/** The merchant ship: hull, containers, bridge, funnel, mast and wake. */
+function drawShip(cv: Canvas, bx: number, waterY: number, w: number): void {
+  const deckY = waterY - 58;
+  const hullTop = deckY;
+  const hullBot = waterY + 26;
+  const sternX = bx + 30;
+  const bowX = bx + w - 40;
+
+  // Hull: flat deck, raked bow, rounded stern, slightly deeper amidships.
+  cv.fillPoly(
+    [
+      [sternX, hullTop],
+      [bowX - 70, hullTop],
+      [bowX, hullTop + 26],
+      [bowX - 14, hullBot],
+      [sternX + 26, hullBot],
+      [sternX, hullBot - 18],
     ],
     HULL,
   );
-  cv.rect(x + w * 0.10, shipY - 5, w * 0.76, 5, HULL_RED);
-  // Container stacks on deck.
-  const box = (bx: number, by: number, bw: number, bh: number, c: RGB): void => {
-    cv.rect(bx, by, bw, bh, c);
-    cv.rect(bx, by, bw, 2, INK);
-  };
-  const deckY = shipY - hullH;
-  box(x + w * 0.14, deckY - h * 0.09, w * 0.075, h * 0.09, CONTAINER_RED);
-  box(x + w * 0.14, deckY - h * 0.18, w * 0.075, h * 0.09, CONTAINER_BLUE);
-  box(x + w * 0.225, deckY - h * 0.09, w * 0.075, h * 0.09, CONTAINER_GOLD);
-  box(x + w * 0.31, deckY - h * 0.09, w * 0.075, h * 0.09, CONTAINER_GREEN);
-  box(x + w * 0.31, deckY - h * 0.18, w * 0.075, h * 0.09, CONTAINER_RED);
-  box(x + w * 0.395, deckY - h * 0.09, w * 0.075, h * 0.09, CONTAINER_BLUE);
-  // Bridge tower (white) with window band, near the stern (left).
-  cv.rect(x + w * 0.50, deckY - h * 0.23, w * 0.055, h * 0.23, hex('#e8e4d8'));
-  cv.rect(x + w * 0.50, deckY - h * 0.20, w * 0.055, 5, hex('#2c4a63'));
-  cv.rect(x + w * 0.50, deckY - h * 0.165, w * 0.055, 5, hex('#2c4a63'));
-  cv.rect(x + w * 0.50, deckY - h * 0.13, w * 0.055, 5, hex('#2c4a63'));
-  // Funnel behind the bridge.
-  cv.rect(x + w * 0.565, deckY - h * 0.16, w * 0.03, h * 0.16, CONTAINER_RED);
-  cv.rect(x + w * 0.565, deckY - h * 0.16, w * 0.03, 5, INK);
-  // Thin smoke wisp from the stern (left end), where the munitions hit.
-  const wisp: Array<[number, number, number, RGB]> = [
-    [0.115, 0.50, 0.028, SMOKE],
-    [0.10, 0.45, 0.035, SMOKE_LIGHT],
-    [0.085, 0.40, 0.04, SMOKE],
-    [0.07, 0.35, 0.038, SMOKE_LIGHT],
-    [0.105, 0.47, 0.03, SMOKE_LIGHT],
-  ];
-  for (const [fx, fy, fr, col] of wisp) {
-    cv.disc(x + w * fx, y + h * fy, h * fr, col);
-  }
-  // Thin frame around the picture.
-  cv.rect(x, y, w, 3, INK);
-  cv.rect(x, y + h - 3, w, 3, INK);
-  cv.rect(x, y, 3, h, INK);
-  cv.rect(x + w - 3, y, 3, h, INK);
-}
-
-// Small icons drawn above each brief column (48 x 48 box).
-function drawCoinIcon(cv: Canvas, x: number, y: number): void {
-  cv.disc(x + 24, y + 24, 22, GOLD);
-  cv.disc(x + 24, y + 24, 18, hex('#e3b34a'));
-  cv.rect(x + 19, y + 12, 10, 4, hex('#8a5f10'));
-  cv.rect(x + 19, y + 22, 10, 4, hex('#8a5f10'));
-  cv.rect(x + 19, y + 32, 10, 4, hex('#8a5f10'));
-}
-
-function drawStormIcon(cv: Canvas, x: number, y: number): void {
-  cv.disc(x + 16, y + 20, 11, SLATE);
-  cv.disc(x + 28, y + 16, 13, SLATE);
-  cv.disc(x + 36, y + 22, 9, SLATE);
-  cv.rect(x + 6, y + 20, 36, 10, SLATE);
-  cv.line(x + 16, y + 34, x + 12, y + 44, 4, BLUE);
-  cv.line(x + 26, y + 34, x + 22, y + 44, 4, BLUE);
-  cv.line(x + 36, y + 34, x + 32, y + 44, 4, BLUE);
-}
-
-function drawBallotIcon(cv: Canvas, x: number, y: number): void {
-  // Ballot box with a slot, a paper slip going in, and a check mark.
-  cv.rect(x + 8, y + 20, 32, 24, hex('#d8d5cc'));
-  cv.rect(x + 8, y + 20, 32, 24, hex('#d8d5cc'));
-  cv.rect(x + 8, y + 20, 32, 4, STEEL);
-  cv.rect(x + 18, y + 20, 12, 3, INK);
-  cv.poly(
+  // Waterline stripe and a pale sheer line along the deck edge.
+  cv.fillPoly(
     [
-      [x + 20, y + 2],
-      [x + 28, y + 2],
-      [x + 26, y + 20],
-      [x + 22, y + 20],
-    ],
-    hex('#f2ede0'),
-  );
-  cv.line(x + 12, y + 34, x + 18, y + 40, 4, RED);
-  cv.line(x + 18, y + 40, x + 32, y + 26, 4, RED);
-}
-
-// A thin rule with a small diamond in the middle.
-function divider(cv: Canvas, x: number, y: number, w: number): void {
-  cv.rect(x, y, w, 2, INK);
-  const cx = x + w / 2;
-  cv.poly(
-    [
-      [cx, y - 5],
-      [cx + 6, y + 1],
-      [cx, y + 7],
-      [cx - 6, y + 1],
+      [sternX + 4, hullTop + 10],
+      [bowX - 66, hullTop + 10],
+      [bowX - 52, hullTop + 22],
+      [sternX + 4, hullTop + 22],
     ],
     RED,
   );
+  cv.rect(sternX, hullTop - 3, bowX - 70 - sternX, 3, DECK);
+
+  // Containers in three rows, alternating muted colours.
+  const boxCols: Rgb[] = [
+    [196, 84, 44],
+    [52, 110, 84],
+    [196, 150, 52],
+    [74, 104, 150],
+  ];
+  const boxW = 62;
+  const boxH = 24;
+  let row = 0;
+  for (let y = hullTop - boxH; y >= hullTop - boxH * 3; y -= boxH) {
+    const count = row === 0 ? 5 : row === 1 ? 6 : 4;
+    for (let i = 0; i < count; i++) {
+      const x = sternX + 58 + i * (boxW + 3) + (row === 2 ? 30 : 0);
+      cv.rect(x, y, boxW, boxH - 3, boxCols[(i + row) % boxCols.length]);
+      cv.rect(x, y, boxW, 2, WHITE);
+    }
+    row++;
+  }
+
+  // Bridge tower near the bow and the funnel behind the containers.
+  const bridgeX = bowX - 132;
+  cv.rect(bridgeX, hullTop - 96, 52, 96, WHITE);
+  cv.rect(bridgeX, hullTop - 96, 52, 10, HULL_DARK);
+  for (let f = 0; f < 3; f++) {
+    cv.rect(bridgeX + 5, hullTop - 84 + f * 16, 42, 8, NAVY);
+  }
+  cv.rect(sternX + 78, hullTop - 66, 26, 66, [214, 84, 44]);
+  cv.rect(sternX + 78, hullTop - 66, 26, 8, HULL_DARK);
+
+  // Mast with a small Palau-style flag: blue field, gold disc.
+  cv.line(bowX - 106, hullTop - 96, bowX - 106, hullTop - 138, 3, HULL_DARK);
+  cv.rect(bowX - 106, hullTop - 138, 34, 20, [0, 102, 179]);
+  cv.disc(bowX - 89, hullTop - 128, 6, [255, 209, 0]);
+
+  // Bow wave and a foam wake trailing from the stern.
+  cv.fillPoly(
+    [
+      [bowX - 6, waterY + 4],
+      [bowX + 44, waterY + 16],
+      [bowX + 30, waterY + 26],
+      [bowX - 10, waterY + 18],
+    ],
+    WHITE,
+  );
+  for (let i = 0; i < 4; i++) {
+    cv.ellipse(sternX - 14 - i * 26, waterY + 10 + i * 3, 20 - i * 3, 4, WHITE);
+  }
+}
+
+/** The whole lead picture inside the box (bx, by, bw, bh). */
+function drawLeadPicture(cv: Canvas, bx: number, by: number, bw: number, bh: number): void {
+  const horizonY = by + bh * 0.52;
+
+  // Dusk sky in three bands, then the sea in two.
+  cv.vband(bx, by, bw, horizonY - by, SKY_TOP, SKY_MID);
+  cv.rect(bx, by + (horizonY - by) * 0.62, bw, (horizonY - by) * 0.38, SKY_LOW);
+  cv.vband(bx, horizonY, bw, bh - (horizonY - by), SEA_MID, SEA_DEEP);
+  cv.rect(bx, horizonY, bw, 3, SEA_LIGHT);
+
+  // Low sun, half-hidden by a thin cloud bar.
+  cv.disc(bx + bw * 0.74, by + bh * 0.3, 30, SUN);
+  cv.disc(bx + bw * 0.74, by + bh * 0.3, 22, BLAST);
+  cv.ellipse(bx + bw * 0.6, by + bh * 0.2, 92, 10, SKY_LOW);
+  cv.ellipse(bx + bw * 0.34, by + bh * 0.13, 70, 8, SKY_MID);
+
+  // Distant headland on the horizon, left side.
+  cv.fillPoly(
+    [
+      [bx, horizonY],
+      [bx + 90, horizonY - 26],
+      [bx + 190, horizonY - 8],
+      [bx + 230, horizonY],
+    ],
+    [122, 104, 82],
+  );
+
+  // The blockade line: a dashed marker running down the right third,
+  // with two buoys riding the swell.
+  const blockX = bx + bw * 0.82;
+  cv.dashed(blockX, horizonY + 8, blockX, by + bh - 44, 3, 14, 10, WHITE);
+  cv.disc(blockX, horizonY + 46, 8, RED);
+  cv.disc(blockX, horizonY + 46, 4, WHITE);
+  cv.disc(blockX, by + bh - 62, 8, RED);
+  cv.disc(blockX, by + bh - 62, 4, WHITE);
+
+  // The ship sits left of the blockade line, stern toward the viewer.
+  drawShip(cv, bx + 40, horizonY + 46, bw * 0.62);
+
+  // The strike: flash and smoke at the stern, where the munitions hit.
+  const hitX = bx + 66;
+  const hitY = horizonY + 30;
+  starburst(cv, hitX, hitY - 18, 46, 18, 9, BLAST);
+  starburst(cv, hitX, hitY - 18, 28, 12, 9, BLAST_CORE);
+  cv.disc(hitX - 16, hitY - 52, 16, SMOKE);
+  cv.disc(hitX + 8, hitY - 66, 20, SMOKE);
+  cv.disc(hitX + 26, hitY - 48, 13, SMOKE);
+
+  // The aircraft that fired, high on the right with a contrail.
+  drawJet(cv, bx + bw * 0.68, by + bh * 0.2, 1.0);
+
+  // Swell lines across the sea.
+  for (let i = 0; i < 6; i++) {
+    const wy = horizonY + 26 + i * 22;
+    const wx = bx + 30 + (i % 2) * 120;
+    cv.line(wx, wy, wx + 90, wy + 4, 2, SEA_LIGHT);
+    cv.line(wx + 300, wy + 8, wx + 380, wy + 12, 2, SEA_LIGHT);
+  }
+
+  // Caption chip along the bottom edge of the picture.
+  cv.rect(bx, by + bh - 34, bw, 34, NAVY);
+  drawText(
+    cv,
+    "A US aircraft fires on the stern of a Palau-flagged merchant ship in the Gulf of Oman.",
+    bx + 12,
+    by + bh - 12,
+    { size: 15, bold: false, tracking: 0 },
+    WHITE,
+  );
 }
 
 // ---------------------------------------------------------------------------
-// The front page: masthead, lead story, three briefs, markets, footer
+// Page furniture: masthead, headline, briefs, markets, footer
 // ---------------------------------------------------------------------------
 
-const W = 1024;
-const H = 1024;
-const MARGIN = 32;
-const CONTENT = W - MARGIN * 2;
+interface Brief {
+  kicker: string;
+  head: string;
+  body: string;
+}
 
-function buildPage(): Canvas {
-  const cv = new Canvas(W, H, PAPER);
-  const ts = new Typesetter(cv);
+const BRIEFS: Brief[] = [
+  {
+    kicker: "EU BUDGET",
+    head: "Brussels leaves $1.7 trillion budget undecided",
+    body: "EU leaders ended their summit without agreement on the 2028\u20132034 budget, worth about $1.7 trillion. A Ukraine loan must wait until December.",
+  },
+  {
+    kicker: "THANKSGIVING STORMS",
+    head: "Storms cut power for hundreds of thousands",
+    body: "Heavy storms cut power for hundreds of thousands of homes on both US coasts. Macy's 100th Thanksgiving parade moves to Saturday.",
+  },
+  {
+    kicker: "SPAIN VOTES",
+    head: "Spain votes on Sunday as conservatives lead",
+    body: "Spain votes in a snap election on Sunday. The conservatives lead the polls, and Prime Minister Sanchez trails his rivals.",
+  },
+];
 
-  // Top red bar.
-  cv.rect(0, 0, W, 10, RED);
+const LEAD_BODY =
+  "A United States aircraft fired precision munitions at the stern of a " +
+  "Palau-flagged merchant ship in the Gulf of Oman on Friday, disabling the " +
+  "vessel after it pressed on toward Iranian waters despite repeated warnings. " +
+  "The crew was unharmed; the ship's propulsion was knocked out. Iran said " +
+  "the Strait of Hormuz would not reopen.";
 
-  // Masthead.
-  ts.drawCentred('THE WORLD TODAY', W / 2, 24, 64, 'bold', INK);
-  ts.drawCentred('FRIDAY, 27 NOVEMBER 2026', W / 2, 100, 28, 'bold', RED);
-  cv.rect(MARGIN, 140, CONTENT, 3, INK);
-  cv.rect(MARGIN, 146, CONTENT, 1, INK);
-  ts.drawCentred(
-    "ONE DAY  •  ONE PAGE  •  THE WORLD'S NEWS",
-    W / 2,
-    156,
-    16,
-    'regular',
-    MUTED,
+const STANDFIRST =
+  "Washington says the ship ignored repeated warnings before the strike; " +
+  "Tehran insists the strait stays shut.";
+
+function drawMasthead(cv: Canvas): void {
+  // Top rule and dateline row.
+  cv.rect(MARGIN, 26, COL_W, 2, INK);
+  drawText(cv, "FRIDAY, 27 NOVEMBER 2026", MARGIN, 50, { size: 13, bold: true, tracking: 1 }, INK);
+  drawRight(cv, "ONE PAGE  \u2022  ONE PICTURE", MARGIN + COL_W, 50, { size: 13, bold: true, tracking: 1 }, INK);
+
+  // The nameplate.
+  drawCentred(cv, "THE WORLD TODAY", PAGE_W / 2, 116, { size: 62, bold: true, tracking: 2 }, INK);
+  drawCentred(
+    cv,
+    "SUMMING UP THE WORLD'S NEWS  \u2022  FRIDAY 27 NOVEMBER 2026",
+    PAGE_W / 2,
+    140,
+    { size: 15, bold: false, tracking: 2 },
+    GREY,
   );
+  // Double rule under the nameplate.
+  cv.rect(MARGIN, 150, COL_W, 3, INK);
+  cv.rect(MARGIN, 156, COL_W, 1, INK);
+}
 
-  // Lead kicker + headline.
-  ts.draw('GULF OF OMAN  —  BLOCKADE', MARGIN, 186, 20, 'bold', RED);
-  ts.draw('UNITED STATES', W - MARGIN - ts.width('UNITED STATES', 20, 'bold'), 186, 20, 'bold', SLATE);
-  let y = 212;
-  y = ts.paragraph(
-    'US DISABLES SECOND SHIP BREACHING IRAN BLOCKADE',
-    MARGIN,
-    y,
-    CONTENT,
-    44,
-    'bold',
-    INK,
-    5,
+function drawHeadline(cv: Canvas): void {
+  drawCentred(cv, "US DISABLES SECOND SHIP", PAGE_W / 2, 512, { size: 46, bold: true, tracking: 1 }, INK);
+  drawCentred(cv, "IN IRAN BLOCKADE", PAGE_W / 2, 560, { size: 46, bold: true, tracking: 1 }, INK);
+  drawParaCentred(
+    cv,
+    STANDFIRST,
+    PAGE_W / 2,
+    574,
+    780,
+    { size: 18, bold: false, tracking: 0 },
+    23,
+    GREY,
   );
-  y += 4;
-  y = ts.paragraph(
-    "A US aircraft fires precision munitions at the stern of a Palau-flagged merchant ship after repeated warnings; the crew is unharmed.",
-    MARGIN,
-    y,
-    CONTENT,
-    22,
-    'regular',
-    SLATE,
-    4,
-  );
+}
 
-  // Lead picture.
-  const picY = y + 12;
-  const picH = 190;
-  drawShip(cv, MARGIN, picY, CONTENT, picH);
-  const capY = picY + picH + 10;
-  ts.draw(
-    'A merchant ship under way in the Gulf of Oman, near the Strait of Hormuz.',
-    MARGIN,
-    capY,
-    16,
-    'regular',
-    MUTED,
-  );
-  ts.draw(
-    'Illustration.',
-    MARGIN + ts.width('A merchant ship under way in the Gulf of Oman, near the Strait of Hormuz. ', 16, 'regular') + 8,
-    capY,
-    16,
-    'bold',
-    MUTED,
-  );
-
-  // Lead body, short lines under the caption.
-  const bodyY = capY + 30;
-  ts.paragraph(
-    "The US military said it disabled a second merchant ship trying to breach its blockade of Iranian ports on Friday. The vessel's propulsion was knocked out and the crew was unharmed. Iranian adviser Mohammad Mokhber said the Strait of Hormuz will not reopen.",
-    MARGIN,
-    bodyY,
-    CONTENT,
-    20,
-    'regular',
-    INK,
-    5,
-  );
-
-  // Divider above the briefs.
-  const divY = 712;
-  divider(cv, MARGIN, divY, CONTENT);
-
-  // Three brief columns.
-  const colW = (CONTENT - 2 * 24) / 3;
-  const colY = divY + 22;
-  const briefs = [
-    {
-      icon: drawCoinIcon,
-      kicker: 'EUROPE  —  EU',
-      head: 'EU BUDGET TALKS FAIL',
-      body: "Leaders leave the 2028–2034 budget, worth $1.7 trillion, undecided; Ukraine's loan waits.",
-    },
-    {
-      icon: drawStormIcon,
-      kicker: 'WEATHER  —  AMERICA',
-      head: 'THANKSGIVING STORMS CUT POWER',
-      body: "Hundreds of thousands lose power on both coasts; Macy's 100th parade moves to Saturday.",
-    },
-    {
-      icon: drawBallotIcon,
-      kicker: 'POLITICS  —  SPAIN',
-      head: 'SPAIN VOTES SUNDAY',
-      body: 'A snap election on Sunday; conservatives lead the polls and Prime Minister Sanchez trails.',
-    },
-  ];
-  briefs.forEach((b, i) => {
-    const cx = MARGIN + i * (colW + 24);
-    b.icon(cv, cx, colY);
-    let by = colY + 50;
-    ts.draw(b.kicker, cx, by, 16, 'bold', RED);
-    by += 24;
-    by = ts.paragraph(b.head, cx, by, colW, 23, 'bold', INK, 3);
-    by += 6;
-    ts.paragraph(b.body, cx, by, colW, 16, 'regular', INK, 4);
-    if (i < 2) cv.rect(cx + colW + 12, colY, 1, 168, hex('#c9c2ae'));
+function drawBriefs(cv: Canvas, topY: number): void {
+  const gap = 24;
+  const colW = (COL_W - gap * 2) / 3;
+  BRIEFS.forEach((brief, i) => {
+    const x = MARGIN + i * (colW + gap);
+    // Kicker with a short red rule above it.
+    cv.rect(x, topY, 34, 3, RED);
+    drawText(cv, brief.kicker, x, topY + 22, { size: 13, bold: true, tracking: 2 }, RED);
+    // Headline, then body.
+    const headStyle = { size: 20, bold: true, tracking: 0 };
+    const headLines = wrapLines(brief.head, colW, headStyle);
+    let y = topY + 34;
+    for (const line of headLines) {
+      drawText(cv, line, x, y + 16, headStyle, INK);
+      y += 24;
+    }
+    drawPara(cv, brief.body, x, y + 4, colW, { size: 15, bold: false, tracking: 0 }, 18, INK);
   });
+}
 
-  // Markets strip.
-  const stripY = 952;
-  cv.rect(0, stripY, W, 30, INK);
-  ts.drawCentred(
-    'MARKETS  •  SHANGHAI +3.7%  •  STOCKS RISE WORLDWIDE  •  OIL ON EDGE',
-    W / 2,
-    stripY + 7,
-    18,
-    'bold',
-    PAPER,
+function drawMarkets(cv: Canvas, y: number, h: number): void {
+  cv.rect(MARGIN, y, COL_W, h, NAVY);
+  const line = "MARKETS:   SHANGHAI +3.7%   \u2022   WORLD STOCKS RISE   \u2022   OIL ON EDGE";
+  drawCentred(cv, line, PAGE_W / 2, y + h / 2 + 6, { size: 16, bold: true, tracking: 0 }, WHITE);
+}
+
+function drawFooter(cv: Canvas): void {
+  cv.rect(MARGIN, 984, COL_W, 1, GREY);
+  drawCentred(
+    cv,
+    "Sources: CBS News  \u2022  Al Jazeera  \u2022  PBS NewsHour  \u2014  All stories reported 27 November 2026.",
+    PAGE_W / 2,
+    1006,
+    { size: 12, bold: false, tracking: 0 },
+    GREY,
   );
-
-  // Footer.
-  ts.drawCentred(
-    'FRIDAY, 27 NOVEMBER 2026  —  ALL STORIES REPORTED ON 27 NOVEMBER 2026',
-    W / 2,
-    990,
-    14,
-    'bold',
-    MUTED,
-  );
-  ts.drawCentred('Sources: CBS News  •  Al Jazeera  •  PBS NewsHour', W / 2, 1008, 12, 'regular', MUTED);
-
-  return cv;
 }
 
 // ---------------------------------------------------------------------------
@@ -675,11 +768,44 @@ function buildPage(): Canvas {
 // ---------------------------------------------------------------------------
 
 function main(): void {
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const cv = new Canvas(PAGE_W, PAGE_H, PAPER);
+  // A faint darker edge frames the sheet.
+  cv.rect(0, 0, PAGE_W, 4, PAPER_DARK);
+  cv.rect(0, PAGE_H - 4, PAGE_W, 4, PAPER_DARK);
+
+  drawMasthead(cv);
+
+  const picX = MARGIN;
+  const picY = 166;
+  const picW = COL_W;
+  const picH = 300;
+  cv.rect(picX - 2, picY - 2, picW + 4, picH + 4, INK);
+  drawLeadPicture(cv, picX, picY, picW, picH);
+  // Tag for the dashed blockade line, set on a paper chip in the sky.
+  const blockX = picX + picW * 0.82;
+  cv.rect(blockX - 40, picY + 128, 80, 18, PAPER);
+  drawCentred(cv, "BLOCKADE", blockX, picY + 141, { size: 11, bold: true, tracking: 1 }, NAVY);
+
+  drawHeadline(cv);
+
+  // Lead story body, full width under a rule.
+  cv.rect(MARGIN, 630, COL_W, 1, INK);
+  const afterBody = drawPara(cv, LEAD_BODY, MARGIN, 642, COL_W, { size: 18, bold: false, tracking: 0 }, 24, INK);
+  void afterBody;
+
+  // Three brief columns, then the markets strip and the footer.
+  cv.rect(MARGIN, 748, COL_W, 1, INK);
+  drawBriefs(cv, 762);
+  drawMarkets(cv, 936, 36);
+  drawFooter(cv);
+
+  const png = encodePng(PAGE_W, PAGE_H, cv.px);
+  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? join(HERE, "out");
   mkdirSync(outDir, { recursive: true });
-  const page = buildPage();
-  const png = encodePng(W, H, page.px);
-  writeFileSync(join(outDir, 'entry.png'), png);
+  const outPath = join(outDir, "entry.png");
+  writeFileSync(outPath, png);
+  const sha = createHash("sha256").update(png).digest("hex");
+  console.log(`wrote ${outPath} (${png.length} bytes) sha256=${sha}`);
 }
 
 main();
